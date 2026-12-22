@@ -1056,6 +1056,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
 
     def hc_post(self, x, residual, post, comb):
+        if self.hc_pre_width_alignment > 1:
+            # A6: the in-tree npu_hc_post needs aclnnHcPost, which this CANN's
+            # libopapi.so does not ship. Mirror deepseek_v4's A6 path: PTA
+            # npu_mhc_post(x=residual stream [T,n,D], h_res=comb [T,n,n],
+            # h_out=sub-layer output [T,D], h_post=post [T,n]).
+            import torch_npu
+
+            return torch_npu.npu_mhc_post(residual, comb, x, post)
         return torch.ops._C_ascend.npu_hc_post(
             x.unsqueeze(0),
             residual.unsqueeze(0),

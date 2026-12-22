@@ -378,6 +378,40 @@ def maybe_normalize_mxfp_scale_layout(scale: torch.Tensor | None) -> torch.Tenso
     return scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
 
 
+def swiglu_group_quant_a6(
+    x: torch.Tensor,
+    clamp_value: float | None = 0.0,
+    dst_type: torch.dtype = torch.float8_e4m3fn,
+) -> tuple[torch.Tensor, torch.Tensor, None]:
+    """A6/CANN 9.3 replacement for ``_C_ascend.npu_swiglu_group_quant``.
+
+    CANN 9.3's delivered ``aclnnSwigluGroupQuant`` ABI and ``quant_mode``
+    semantics changed; the in-tree binding's old argument tuple fails with
+    ``EZ1001 Check yOut != nullptr`` / tiling error 561002.  PTA's
+    ``npu_swiglu_mx_quant`` with ``swiglu_mode=0`` (contiguous halves) and
+    ``activate_left=True`` performs ``silu(gate) * up`` followed by the same
+    MXFP8 quantization as ``npu_dynamic_mx_quant``.  Keep the in-tree kernel's
+    clamp contract by clamping first: ``gate <= limit`` and
+    ``-limit <= up <= limit``.
+    """
+    limit = 0.0 if clamp_value is None else float(clamp_value)
+    if limit > 0.0:
+        half = x.shape[-1] // 2
+        gate = x[..., :half].clamp(max=limit)
+        up = x[..., half:].clamp(min=-limit, max=limit)
+        x = torch.cat((gate, up), dim=-1)
+    quantized, scale = torch_npu.npu_swiglu_mx_quant(
+        x,
+        activate_dim=-1,
+        activate_left=True,
+        swiglu_mode=0,
+        clamp_limit=limit,
+        dst_type=dst_type,
+        scale_alg=0,
+    )
+    return quantized, scale, None
+
+
 @lru_cache(maxsize=1)
 def enable_fusion_gmmswigluquant():
     from vllm_ascend.ascend_config import get_ascend_config

@@ -2119,6 +2119,27 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         return False
 
     @staticmethod
+    def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
+        """A6 routes partial RoPE through the delivered CANN 9.3 op.
+
+        The in-tree ``_C_ascend.inplace_partial_rotary_mul`` entry fails on A6
+        with ``aclnnInplacePartialRotaryMul`` EZ1001 / null executor (the A5
+        op_api binary does not carry the A6 executor), while the delivered
+        ``cann_ops_transformer`` op has been verified on A6 card 0 for the
+        kv/q/indexer shapes. Its schema has no ``negate_sin``: pass the
+        already-negated sine for the inverse call, as the A5 contract does.
+        """
+        from vllm_ascend.device.delivered_op import delivered_op_or_none
+
+        fn = delivered_op_or_none("inplace_partial_rotary_mul")
+        if fn is None:
+            return BaseDeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=start, end=end, inverse=inverse)
+        work = x.unsqueeze(-2) if x.ndim == 2 else x
+        work = work.unsqueeze(1) if work.ndim == 3 else work
+        fn(work, cos, -sin if inverse else sin, rotary_mode="interleave", partial_slice=[start, end])
+        return x
+
+    @staticmethod
     def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
         # A -1 marks a route to skip. Taking its absolute value would read expert output row 1.
         return A5DeviceAdaptor.npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs)
@@ -2127,13 +2148,19 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def get_dsa_indexer_quant_mode() -> int:
-        return A5DeviceAdaptor.get_dsa_indexer_quant_mode()
+        # A6 V4.1 uses the packed MXFP4/HiF4 indexer cache regardless of the
+        # served ``indexer_kv_dtype`` flag; metadata and compute must agree.
+        from vllm_ascend.device import indexer_c4
+
+        return indexer_c4.quant_mode()
 
     @staticmethod
     def get_dsa_indexer_compute_quant_mode() -> int:
-        # A6's arch92 operator consumes packed MXFP4 directly in mode 5,
-        # matching the mode its metadata operator advertises.
-        return A5DeviceAdaptor.get_dsa_indexer_quant_mode()
+        # Same mode as the metadata operator: MXFP4 -> 5, HiF4 -> 6. A5 keeps
+        # its own mode-1 packed compute path.
+        from vllm_ascend.device import indexer_c4
+
+        return indexer_c4.quant_mode()
 
     @staticmethod
     def prepare_dsa_indexer_weights(weights):

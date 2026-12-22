@@ -28,6 +28,15 @@ def _indexer_quant_mode() -> int:
         return 1
 
 
+def _is_a6_device() -> bool:
+    try:
+        from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+
+        return get_ascend_device_type() == AscendDeviceType.A6
+    except Exception:
+        return False
+
+
 def _dsl_call(fn, /, **kwargs):
     """Call a delivered DSL kernel by keyword, dropping params this build lacks.
 
@@ -110,10 +119,16 @@ def _get_dsl_ops(name: str):
     # ``_dsl`` suffix, so try every combination.
     names = tuple(f"{base}{sfx}" for sfx in dict.fromkeys(("", suffix)) for base in (name, f"{name}_v2"))
     compute = _import_dsl_module(_dsl_candidates(names), name)
-    # Some builds export metadata beside compute in the very same module.
-    metadata_leaves = tuple(f"{n}_metadata" for n in names)
-    metadata = _import_dsl_module(_dsl_candidates(metadata_leaves) + _dsl_candidates(names), f"{name}_metadata")
-    return getattr(compute, name), getattr(metadata, f"{name}_metadata")
+    metadata_attr = f"{name}_metadata"
+    # A6 arch92 exports metadata beside compute in the same module; prefer that
+    # so one build supplies the matching quant_mode schema.  A5 keeps the
+    # original separate-metadata lookup order.
+    if _is_a6_device() and hasattr(compute, metadata_attr):
+        metadata = compute
+    else:
+        metadata_leaves = tuple(f"{n}_metadata" for n in names)
+        metadata = _import_dsl_module(_dsl_candidates(metadata_leaves) + _dsl_candidates(names), metadata_attr)
+    return getattr(compute, name), getattr(metadata, metadata_attr)
 
 
 torch.library.define(
@@ -521,7 +536,7 @@ torch.library.define(
     "Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, int? batch_size=None, int? max_seqlen_q=None, "
     "int? max_seqlen_ori_kv=None, int? max_seqlen_cmp_kv=None, int num_heads_q, int num_heads_kv, int "
     'head_dim, int quant_mode, str layout_q="TND", str layout_kv="PA_BBND", bool has_ori_kv=True, bool '
-    "has_cmp_kv=True) -> Tensor",
+    "has_cmp_kv=True, int? ori_topk=None, int? cmp_topk=None, int? cmp_ratio=None) -> Tensor",
 )
 
 
@@ -533,7 +548,7 @@ torch.library.define(
     "Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, Tensor? sinks=None, Tensor? metadata=None, "
     "int rope_head_dim=64, "
     'int quant_mode, float? softmax_scale=None, str layout_q="TND", str layout_kv="PA_BBND", bool '
-    "return_softmax_lse=False) -> (Tensor, Tensor)",
+    "return_softmax_lse=False, int? cmp_ratio=None) -> (Tensor, Tensor)",
 )
 
 
@@ -558,6 +573,9 @@ def _mixed_quant_sparse_flash_mla_metadata_fake(
     layout_kv: str = "PA_BBND",
     has_ori_kv: bool = True,
     has_cmp_kv: bool = True,
+    ori_topk: int | None = None,
+    cmp_topk: int | None = None,
+    cmp_ratio: int | None = None,
 ):
     return torch.empty((1024,), dtype=torch.int32, device=ori_topk_length.device)
 
@@ -586,6 +604,7 @@ def _mixed_quant_sparse_flash_mla_fake(
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
+    cmp_ratio=None,
 ):
     attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     lse_shape: tuple[int, ...]
@@ -622,6 +641,9 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     layout_kv: str = "PA_BBND",
     has_ori_kv: bool = True,
     has_cmp_kv: bool = True,
+    ori_topk: int | None = None,
+    cmp_topk: int | None = None,
+    cmp_ratio: int | None = None,
 ):
     """Generate the core task table through the external operator package."""
     _, dsl_metadata = _get_dsl_ops("mixed_quant_sparse_flash_mla")
@@ -629,7 +651,7 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     # Pass every argument by keyword: the delivered packages order the leading
     # parameters differently (some start with the topk lengths, some with the
     # head geometry), and only the names are stable across builds.
-    return dsl_metadata(
+    kwargs = dict(
         ori_topk_length=ori_topk_length,
         cmp_topk_length=cmp_topk_length,
         cu_seqlens_q=cu_seqlens_q,
@@ -649,6 +671,13 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
         has_ori_kv=has_ori_kv,
         has_cmp_kv=has_cmp_kv,
     )
+    if _is_a6_device():
+        kwargs.update(
+            ori_topk=ori_topk,
+            cmp_topk=cmp_topk,
+            cmp_ratio=cmp_ratio,
+        )
+    return dsl_metadata(**kwargs)
 
 
 @torch.library.impl("vllm_ascend::mixed_quant_sparse_flash_mla", "PrivateUse1")
@@ -675,6 +704,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
+    cmp_ratio=None,
 ):
     """Allocate outputs and pass the original inputs to the external DSL."""
     dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla")
@@ -712,6 +742,8 @@ def _mixed_quant_sparse_flash_mla_impl(
         layout_kv=layout_kv,
         return_softmax_lse=return_softmax_lse,
     )
+    if _is_a6_device() and cmp_ratio is not None:
+        call_kwargs["cmp_ratio"] = cmp_ratio
     if _DSL_ATTENTION_TAKES_OUT[0] is not False:
         try:
             dsl_attention(q, **call_kwargs, out=attn_out, lse=softmax_lse)

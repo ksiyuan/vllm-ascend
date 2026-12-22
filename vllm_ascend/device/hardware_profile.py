@@ -424,6 +424,12 @@ _A6_UNSUPPORTED_CAPABILITIES = frozenset(
         # Same as GemmaRmsNorm: no ascend960dt binary, so RMSNorm with residual
         # falls back to npu_add_rms_norm plus a bias add.
         HardwareCapability.ADD_RMS_NORM_BIAS_OP,
+        # A6-ADAPT: no aclnnMoeGatingTopKHash kernel
+        # The A5 fused MoE router calls
+        # ``torch.ops._C_ascend.moe_gating_top_k_hash``; its aclnn entry is not
+        # in A6's libopapi.so. Removing this capability routes V4.1 layers
+        # through the existing vision-bias torch fallback instead.
+        HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
     }
 )
 _A6_CAPABILITIES = (_A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES) | {

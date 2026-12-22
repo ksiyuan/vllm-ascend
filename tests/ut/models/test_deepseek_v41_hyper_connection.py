@@ -24,6 +24,7 @@ def _layer() -> DeepseekV41DecoderLayer:
     layer.hc_sinkhorn_iters = 3
     layer.norm_eps = 1e-6
     layer.hc_eps = 1e-6
+    layer.hc_pre_width_alignment = 1
     return layer
 
 

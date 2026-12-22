@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
@@ -36,7 +37,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
 )
-from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
+from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat, swiglu_group_quant_a6
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import npu_stream_switch, shared_experts_calculation_stream
@@ -603,6 +604,14 @@ class AscendSharedExperts:
                 activate_left=True,
                 dst_type=SITU_MX_DST_TYPE_E4M3FN,
             )
+        elif get_ascend_device_type() == AscendDeviceType.A6:
+            # CANN 9.3 dropped the in-tree aclnnSwigluGroupQuant ABI; use PTA
+            # SwiGLU+MXFP8 quant with explicit pre-clamp (A5 keeps the kernel).
+            quantized_x, swiglu_out_scale, _ = swiglu_group_quant_a6(
+                submitted_gate_up.gate_up,
+                clamp_value=self.swiglu_limit,
+                dst_type=torch.float8_e4m3fn,
+            )
         else:
             quantized_x, swiglu_out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 submitted_gate_up.gate_up,
@@ -643,6 +652,7 @@ class AscendSharedExperts:
             and gate_up.shape[-1] > 0
             and gate_up.shape[-1] % SWIGLU_MX_INPUT_ALIGNMENT == 0
             and hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
+            and get_ascend_device_type() != AscendDeviceType.A6
         )
 
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:

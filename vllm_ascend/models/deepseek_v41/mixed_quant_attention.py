@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 from vllm.logger import logger
 
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
     build_window_indices_triton,
@@ -308,16 +309,42 @@ def qsmla(
     compressed_lengths=None,
 ):
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
+    is_a6 = get_ascend_device_type() == AscendDeviceType.A6
+    if is_a6:
+        # The delivered A6 MQSMLA kernel dereferences every index slot and
+        # traps on the -1 padding emitted for unused slots (MTE 95 / 507015).
+        # Pin the invalid slots to 0, matching the non-packed path.
+        ori_indices = ori_indices.clamp_min(0)
     has_cmp = cmp_kv is not None
     if has_cmp:
-        cmp_indices = compressed_indices[:, None, :].to(torch.int32).contiguous()
-        cmp_lengths = compressed_lengths
+        raw_cmp = compressed_indices
+        if is_a6:
+            cmp_indices = raw_cmp[:, None, :].to(torch.int32).clamp_min(0).contiguous()
+            if compressed_lengths is not None:
+                cmp_lengths = compressed_lengths
+            else:
+                cmp_lengths = (raw_cmp >= 0).sum(dim=-1, keepdim=True).to(torch.int32)
+        else:
+            cmp_indices = raw_cmp[:, None, :].to(torch.int32).contiguous()
+            cmp_lengths = compressed_lengths
     else:
         cmp_indices = None
         cmp_lengths = None
-    task_metadata = metadata.swa.smla_metadata
+    if is_a6:
+        ratio = metadata.attention.compress_ratio if has_cmp else 0
+        plans = getattr(metadata.swa, "a5_smla_plans", None)
+        if plans is not None and ratio in plans:
+            task_metadata = plans[ratio]
+        else:
+            task_metadata = metadata.swa.smla_metadata
+    else:
+        task_metadata = metadata.swa.smla_metadata
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+
+    a6_kwargs = {}
+    if is_a6:
+        a6_kwargs = {"cmp_ratio": ratio if has_cmp else 1}
 
     output, _ = ops.mixed_quant_sparse_flash_mla(
         q,
@@ -339,6 +366,7 @@ def qsmla(
         layout_q="TND",
         layout_kv="PA_BBND",
         return_softmax_lse=False,
+        **a6_kwargs,
     )
     return output
 

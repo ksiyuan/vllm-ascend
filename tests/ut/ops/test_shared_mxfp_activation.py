@@ -56,6 +56,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.prepared_cls = PreparedLinearInput
         self.quantized = SimpleNamespace(shape=(36, 2048))
         self.fused = Mock(return_value=(self.quantized, "scale", None))
+        self.a6_swiglu = Mock(return_value=(self.quantized, "scale", None))
         self.torch = SimpleNamespace(
             bfloat16="bf16",
             float8_e4m3fn="fp8",
@@ -72,6 +73,9 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "PreparedLinearInput": self.prepared_cls,
             "has_lora": bool,
             "AscendSiluAndMul": self.activation_cls,
+            "AscendDeviceType": SimpleNamespace(A6="A6"),
+            "get_ascend_device_type": lambda: None,
+            "swiglu_group_quant_a6": self.a6_swiglu,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
         }

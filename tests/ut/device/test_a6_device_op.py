@@ -107,7 +107,8 @@ def test_a6_adaptor_and_capabilities():
     assert not profile.supports(device_op.HardwareCapability.GRAPH_MULS_ADD_FUSION)
     assert not profile.supports(device_op.HardwareCapability.ADD_RMS_NORM_BIAS_OP)
     assert not profile.supports(device_op.HardwareCapability.GEMMA_RMS_NORM_OP)
-    assert not profile.supports(device_op.HardwareCapability.SPLIT_QKV_RMSNORM_MROPE)
+    assert not profile.supports(device_op.HardwareCapability.MOE_GATING_TOP_K_HASH_VISION)
+    assert profile.supports(device_op.HardwareCapability.SPLIT_QKV_RMSNORM_MROPE)
 
 
 def test_a6_fp8_indexer_keeps_delivered_operator():

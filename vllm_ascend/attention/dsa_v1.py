@@ -43,6 +43,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, get_storage_block_size
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
@@ -2504,9 +2505,21 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
     def _wo_a_bmm_3d(self, o_proj_input: torch.Tensor) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
-        if self.support_fp8_attention and _has_weight_scale(self.wo_a) and self.wo_a.weight.dim() == 2:
+        if (
+            self.support_fp8_attention
+            and _has_weight_scale(self.wo_a)
+            and (self.wo_a.weight.dim() == 2 or get_ascend_device_type() == AscendDeviceType.A6)
+        ):
             t, g, k = o_proj_input.shape
-            w, ws = self._woa_lut(k, g)
+            if self.wo_a.weight.dim() == 2:
+                w, ws = self._woa_lut(k, g)
+            else:
+                # DS-linear pre-shapes quantized wo_a to the LUT layout
+                # [g, K, N/g] / [g, K/64, N/g, 2]; use it as-is on A6.
+                w = self.wo_a.weight
+                ws = self.wo_a.weight_scale
+                if ws.dtype != torch.float8_e8m0fnu:
+                    ws = ws.view(torch.float8_e8m0fnu)
             o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
             if act_scale.dtype != torch.float8_e8m0fnu:
                 act_scale = act_scale.view(torch.float8_e8m0fnu)

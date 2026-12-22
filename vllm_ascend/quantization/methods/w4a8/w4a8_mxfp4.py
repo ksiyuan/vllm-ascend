@@ -29,7 +29,11 @@ from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
+from vllm_ascend.ops.fused_moe.moe_utils import (
+    cumsum_group_list,
+    maybe_normalize_mxfp_scale_layout,
+    swiglu_group_quant_a6,
+)
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, FP8_METHOD, dispose_tensor
 
@@ -492,6 +496,17 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 dst_type=SITU_MX_DST_TYPE_E4M3FN,
             )
             return hidden_states, maybe_normalize_mxfp_scale_layout(swiglu_out_scale)
+
+        if get_ascend_device_type() == AscendDeviceType.A6:
+            # CANN 9.3 dropped the in-tree aclnnSwigluGroupQuant ABI and changed
+            # quant_mode semantics; use the delivered PTA SwiGLU+MXFP8 quant op
+            # with explicit pre-clamp (A5 keeps the original kernel).
+            hidden_states, out_scale, _ = swiglu_group_quant_a6(
+                hidden_states,
+                clamp_value=mlp_compute_input.swiglu_limit,
+                dst_type=torch.float8_e4m3fn,
+            )
+            return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
         # The `group_index` input for the `npu_swiglu_group_quant` operator
         # currently only supports the `count` type. In the current version, the

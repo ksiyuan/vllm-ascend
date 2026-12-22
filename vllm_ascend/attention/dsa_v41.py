@@ -39,6 +39,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     get_storage_block_size,
 )
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.rope_dsv4 import (
@@ -1419,10 +1420,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         else:
             req.ori_win_left = max(0, window_size - 1)
             req.ori_win_right = 0
-        if req.ori_mask_mode == 4 and req.ori_sparse_indices is not None:
+        if (
+            req.ori_mask_mode == 4
+            and req.ori_sparse_indices is not None
+            and not (self._uses_a5_packed_cache and get_ascend_device_type() == AscendDeviceType.A6)
+        ):
             # v6: band mode owns visibility (window + ori_topk_length); an index
             # list is illegal there and its -1 padding traps the kernel
             # (MTE 95 / 507015).  Capture still hands one over for draft rows.
+            # A6's packed quant_mode=4 arch92 path requires the explicit list.
             req.ori_sparse_indices = None
         return max_ori_seq_len
 
@@ -1593,13 +1599,15 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         index_topk = int(_config_value(text_config, "index_topk"))
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
-        if (
+        is_a6 = get_ascend_device_type() == AscendDeviceType.A6
+        has_a5_smla_buffers = (
             self._uses_a5_packed_cache
             and req.cache_kind == "swa"
             and self._a5_smla_metadata is not None
             and self._a5_smla_length_rows is not None
-        ):
-
+        )
+        if has_a5_smla_buffers and not is_a6:
+            # A5 keeps the PR #92 packed-cache metadata path unchanged.
             def build_a5_smla_metadata() -> None:
                 if metadata_tokens == 0:
                     self._a5_smla_metadata.zero_()
@@ -1621,6 +1629,109 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 DeviceMetadataStage.ATTENTION,
                 build_a5_smla_metadata,
             )
+        if has_a5_smla_buffers and is_a6:
+            # A6 arch92: one metadata buffer per compression ratio lets the SWA
+            # request state feed SWA-only and compressed layers with matching
+            # plans. A5 keeps the original single-buffer path above.
+            ratios = tuple(dict.fromkeys((0, *(_config_value(text_config, "compress_ratios", ()) or ()))))
+            # quant_mode=4 explicit-sparse-index contract: ori_topk is the
+            # index width (not 0), and the index list must stay.
+            ori_topk = (
+                int(req.ori_sparse_indices.shape[-1]) if req.ori_sparse_indices is not None else self._window_size
+            )
+            plans = getattr(self, "_a5_smla_plans", None)
+            plan_lengths = getattr(self, "_a5_smla_plan_lengths", None)
+            if plans is None or plan_lengths is None:
+                plans = self._a5_smla_plans = {}
+                plan_lengths = self._a5_smla_plan_lengths = {}
+            req.a5_smla_plans = {}
+            for plan_ratio in ratios:
+                plan_key = f"smla:a5:w{self._window_size}:c{plan_ratio}"
+                shared_plan = self.common_v41_smla_metadata.get(plan_key)
+                if shared_plan is not None:
+                    req.a5_smla_plans[plan_ratio] = shared_plan
+                    continue
+                if plan_ratio not in plans:
+                    plans[plan_ratio] = (
+                        self._a5_smla_metadata if plan_ratio == 0 else torch.empty_like(self._a5_smla_metadata)
+                    )
+                    plan_lengths[plan_ratio] = (
+                        torch.empty_like(self._a5_smla_length_rows),
+                        torch.empty_like(self._a5_smla_length_rows),
+                    )
+                plan_buffer = plans[plan_ratio]
+                plan_ori, plan_cmp = plan_lengths[plan_ratio]
+
+                def build_a5_smla_metadata(
+                    plan_ratio=plan_ratio,
+                    plan_buffer=plan_buffer,
+                    plan_ori=plan_ori,
+                    plan_cmp=plan_cmp,
+                ) -> None:
+                    if metadata_tokens == 0 or req.num_reqs == 0 or req.positions is None:
+                        plan_buffer.zero_()
+                        return
+                    positions = req.positions
+                    ori = plan_ori[:metadata_tokens]
+                    cmp = plan_cmp[:metadata_tokens]
+                    if req.ori_topk_length is not None:
+                        lengths = req.ori_topk_length[:metadata_tokens]
+                        ori[: lengths.shape[0]].copy_(lengths.reshape(-1, 1))
+                        if lengths.shape[0] < metadata_tokens:
+                            ori[lengths.shape[0] :].zero_()
+                    else:
+                        ori.copy_((positions[:metadata_tokens] + 1).clamp(0, self._window_size).reshape(-1, 1))
+                    if plan_ratio:
+                        rows = torch.arange(metadata_tokens, device=positions.device)
+                        ends = common.query_start_loc[1 : req.num_reqs + 1]
+                        owners = (rows[:, None] >= ends[None, :]).sum(-1).clamp_max(req.num_reqs - 1)
+                        visible = torch.minimum(positions[:metadata_tokens] + 1, req.seq_lens[owners]).clamp_min(0)
+                        visible = torch.where(rows < ends[-1], visible, 0)
+                        cmp.copy_(
+                            torch.div(visible, plan_ratio, rounding_mode="floor").clamp(0, index_topk).reshape(-1, 1)
+                        )
+                        seqused_cmp = torch.div(req.seq_lens, plan_ratio, rounding_mode="floor")
+                    else:
+                        cmp.zero_()
+                        seqused_cmp = None
+                    assert self._device_backend is not None
+                    # arch92's quant_mode=4 contract: explicit sparse indices
+                    # carry visibility; the delivered wrapper defaults supply
+                    # mask modes 0 and no residual KV.
+                    value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
+                        ori,
+                        cmp,
+                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        seqused_ori_kv=req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens,
+                        seqused_cmp_kv=seqused_cmp,
+                        batch_size=req.num_reqs,
+                        max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                        max_seqlen_ori_kv=max_ori_seq_len,
+                        max_seqlen_cmp_kv=(max(max_ori_seq_len // plan_ratio, 1) if plan_ratio else 0),
+                        num_heads_q=64,
+                        num_heads_kv=1,
+                        head_dim=512,
+                        quant_mode=get_current_hardware_profile().smla_quant_mode,
+                        ori_topk=ori_topk,
+                        cmp_topk=(index_topk if plan_ratio else 0),
+                        cmp_ratio=(plan_ratio if plan_ratio else 1),
+                        layout_q="TND",
+                        layout_kv="PA_BBND",
+                        has_ori_kv=True,
+                        has_cmp_kv=bool(plan_ratio),
+                    )
+                    if plan_buffer.numel() != value.numel():
+                        plan_buffer.resize_(value.numel())
+                    plan_buffer.copy_(value)
+
+                req.a5_smla_plans[plan_ratio] = self._publish_task(
+                    self.common_v41_smla_metadata,
+                    plan_key,
+                    plan_buffer,
+                    DeviceMetadataStage.ATTENTION,
+                    build_a5_smla_metadata,
+                )
+            req.smla_metadata = req.a5_smla_plans.get(0)
 
         if self._supports_device_ops and not self._uses_a5_packed_cache and req.cache_kind in {"swa", "long_kv"}:
             has_compressed = operator_ratio in (1, 2)

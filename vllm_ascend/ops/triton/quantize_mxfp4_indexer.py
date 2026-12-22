@@ -189,6 +189,36 @@ def _write_mxfp4_indexer_cache_kernel(
     tl.store(data_cache_ptr + data_base + pair_offsets, packed, mask=valid)
 
 
+def _a6_torch_mxfp4() -> bool:
+    """A6 vector core rejects the Triton MXFP4 VEC VF codegen (0x31/507035).
+
+    A6 uses the delivered PTA ``npu_dynamic_mx_quant`` with the FP4 dtype plus
+    torch indexed scatter instead. A5 keeps the Triton kernels.
+    """
+    try:
+        from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+
+        return get_ascend_device_type() == AscendDeviceType.A6
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _a6_quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    import torch_npu
+
+    dst = getattr(torch_npu, "float4_e2m1fn_x2", None)
+    if dst is None:
+        raise RuntimeError("torch_npu.float4_e2m1fn_x2 is unavailable; cannot quantize the A6 indexer cache")
+    values, scales = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=dst)
+    values = values.view(torch.uint8) if values.dtype != torch.uint8 else values
+    scales = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
+    leading = tuple(x.shape[:-1])
+    return (
+        values.reshape(*leading, _PACKED_WIDTH),
+        scales.reshape(*leading, _GROUP_COUNT),
+    )
+
+
 def quantize_mxfp4_indexer(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize contiguous 128-wide rows to packed E2M1 and E8M0 scales.
 
@@ -197,6 +227,8 @@ def quantize_mxfp4_indexer(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     """
     if x.shape[-1] != _INDEXER_WIDTH:
         raise ValueError(f"MXFP4 indexer width must be {_INDEXER_WIDTH}, got {x.shape[-1]}")
+    if _a6_torch_mxfp4():
+        return _a6_quantize_mxfp4(x)
     contiguous = x.contiguous()
     rows = contiguous.numel() // _INDEXER_WIDTH
     data_i8 = torch.empty((rows, _PACKED_WIDTH), dtype=torch.int8, device=x.device)
@@ -234,6 +266,25 @@ def write_mxfp4_indexer_cache(
         raise ValueError(f"scale cache must end in {expected_scale_tail}, got {tuple(scale_cache.shape)}")
     if data_cache.dtype != torch.uint8 or scale_cache.dtype != torch.uint8:
         raise ValueError("A5 index cache data and scale planes must be uint8")
+    if x.shape[0] and _a6_torch_mxfp4():
+        # A6: quantize with PTA and scatter with torch indexed assignment.
+        values, scales = _a6_quantize_mxfp4(x)
+        slots_i = slots.reshape(-1, 2).to(torch.int64)
+        page = slots_i[:, 0]
+        slot = slots_i[:, 1]
+        valid = (page >= 0) & (slot >= 0)
+        block = data_cache.shape[1]
+        flat = page * block + slot
+        head = torch.where(valid[:1], flat[:1], torch.zeros_like(flat[:1]))
+        safe = torch.where(valid, flat, head.expand_as(flat))
+        keep = valid.reshape((valid.shape[0],) + (1,) * (values.ndim))
+        src_v = values.unsqueeze(1)
+        src_s = scales.unsqueeze(1)
+        src_v = torch.where(keep, src_v, src_v[:1].expand_as(src_v))
+        src_s = torch.where(keep, src_s, src_s[:1].expand_as(src_s))
+        data_cache[safe // block, safe % block] = src_v
+        scale_cache[safe // block, safe % block] = src_s
+        return
     if x.shape[0]:
         _write_mxfp4_indexer_cache_kernel[(x.shape[0],)](
             x.contiguous(),
